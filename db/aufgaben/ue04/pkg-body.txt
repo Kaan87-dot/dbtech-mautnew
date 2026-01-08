@@ -16,8 +16,233 @@ create or replace package body maut_service as
     p_achszahl fahrzeug.achsen%type,
     p_kennzeichen fahrzeug.kennzeichen%type
   ) as
+    -- Lokale Variablen für Fahrzeugdaten (Automatikverfahren)
+    v_fz_id fahrzeug.fz_id%type;
+    v_fzg_id fahrzeuggerat.fzg_id%type;
+    v_sskl_id fahrzeug.sskl_id%type;
+    v_achsen_db fahrzeug.achsen%type;
+    v_fahrzeug_gefunden number := 0;
+    
+    -- Lokale Variablen für Buchung (Manuelles Verfahren)
+    v_buchung_id buchung.buchung_id%type;
+    v_buchung_abschnitt buchung.abschnitts_id%type;
+    v_kategorie_id buchung.kategorie_id%type;
+    v_kategorie_achszahl mautkategorie.achszahl%type;
+    v_buchung_gefunden number := 0;
+    
+    -- Lokale Variablen für Mautberechnung
+    v_laenge mautabschnitt.laenge%type;
+    v_mautsatz mautkategorie.mautsatz_je_km%type;
+    v_kosten number(8,2);
+    v_neue_maut_id mauterhebung.maut_id%type;
+    
+    -- Hilfsvariablen
+    v_vergleichs_achsen varchar2(10);
+    
   begin
-    test(p_mautabschnitt);
+    dbms_output.put_line('=== Mautberechnung Start ===');
+    dbms_output.put_line('Abschnitt: ' || p_mautabschnitt);
+    dbms_output.put_line('Achszahl: ' || p_achszahl);
+    dbms_output.put_line('Kennzeichen: ' || p_kennzeichen);
+    
+    -- =========================================================================
+    -- 1. Prüfung: Ist das Fahrzeug im AUTOMATIKVERFAHREN?
+    -- =========================================================================
+    begin
+      select f.fz_id, fg.fzg_id, f.sskl_id, f.achsen
+      into v_fz_id, v_fzg_id, v_sskl_id, v_achsen_db
+      from fahrzeug f
+      join fahrzeuggerat fg on f.fz_id = fg.fz_id
+      where trim(f.kennzeichen) = trim(p_kennzeichen)
+        and f.abmeldedatum is null
+        and fg.status = 'active'
+        and rownum = 1;
+      
+      v_fahrzeug_gefunden := 1;
+      dbms_output.put_line('-> Fahrzeug im AUTOMATIKVERFAHREN gefunden');
+      dbms_output.put_line('   FZ_ID: ' || v_fz_id || ', FZG_ID: ' || v_fzg_id);
+      dbms_output.put_line('   Achsen in DB: ' || v_achsen_db);
+      
+    exception
+      when no_data_found then
+        v_fahrzeug_gefunden := 0;
+        dbms_output.put_line('-> Fahrzeug NICHT im Automatikverfahren');
+    end;
+    
+    -- =========================================================================
+    -- 2. Automatikverfahren durchführen
+    -- =========================================================================
+    if v_fahrzeug_gefunden = 1 then
+      -- Achsprüfung im Automatikverfahren
+      dbms_output.put_line('--- Achsprüfung Automatikverfahren ---');
+      
+      if v_achsen_db < 5 then
+        -- Direkter Vergleich bei 2, 3, 4 Achsen
+        if p_achszahl != v_achsen_db then
+          dbms_output.put_line('FEHLER: Achszahl stimmt nicht überein!');
+          dbms_output.put_line('Erwartet: ' || v_achsen_db || ', Übermittelt: ' || p_achszahl);
+          raise_application_error(-20002, 'Achszahl stimmt nicht mit Fahrzeugdaten überein');
+        end if;
+      else
+        -- Bei >= 5 Achsen: Prüfung ob übermittelte Achszahl >= 5
+        if p_achszahl < 5 then
+          dbms_output.put_line('FEHLER: Fahrzeug hat >= 5 Achsen, aber übermittelt wurde < 5');
+          raise_application_error(-20002, 'Achszahl stimmt nicht mit Fahrzeugdaten überein');
+        end if;
+      end if;
+      
+      dbms_output.put_line('Achsprüfung erfolgreich');
+      
+      -- Abschnittslänge ermitteln
+      select laenge into v_laenge
+      from mautabschnitt
+      where abschnitts_id = p_mautabschnitt;
+      
+      dbms_output.put_line('Abschnittslänge: ' || v_laenge || ' m');
+      
+      -- Mautkategorie und Mautsatz ermitteln
+      if v_achsen_db < 5 then
+        v_vergleichs_achsen := '= ' || v_achsen_db;
+      else
+        v_vergleichs_achsen := '>= 5';
+      end if;
+      
+      select kategorie_id, mautsatz_je_km
+      into v_kategorie_id, v_mautsatz
+      from mautkategorie
+      where sskl_id = v_sskl_id
+        and achszahl = v_vergleichs_achsen;
+      
+      dbms_output.put_line('Kategorie: ' || v_kategorie_id || ', Mautsatz: ' || v_mautsatz || ' Cent/km');
+      
+      -- Mautkosten berechnen
+      -- Formel: (Länge_in_m / 1000) * (Mautsatz_in_Cent / 100)
+      v_kosten := round((v_laenge / 1000.0) * (v_mautsatz / 100.0), 2);
+      
+      dbms_output.put_line('Berechnete Kosten: ' || v_kosten || ' EUR');
+      
+      -- Neue MAUT_ID ermitteln
+      select nvl(max(maut_id), 0) + 1 into v_neue_maut_id from mauterhebung;
+      
+      -- Datensatz in MAUTERHEBUNG eintragen
+      insert into mauterhebung (
+        maut_id,
+        abschnitts_id,
+        fzg_id,
+        kategorie_id,
+        befahrungsdatum,
+        kosten
+      ) values (
+        v_neue_maut_id,
+        p_mautabschnitt,
+        v_fzg_id,
+        v_kategorie_id,
+        systimestamp,
+        v_kosten
+      );
+      
+      commit;
+      dbms_output.put_line('Mauterhebung gespeichert (MAUT_ID: ' || v_neue_maut_id || ')');
+      dbms_output.put_line('=== Automatikverfahren erfolgreich ===');
+      return;
+    end if;
+    
+    -- =========================================================================
+    -- 3. Prüfung: Ist das Fahrzeug im MANUELLEN VERFAHREN?
+    -- =========================================================================
+    begin
+      select b.buchung_id, b.abschnitts_id, b.kategorie_id, mk.achszahl
+      into v_buchung_id, v_buchung_abschnitt, v_kategorie_id, v_kategorie_achszahl
+      from buchung b
+      join mautkategorie mk on b.kategorie_id = mk.kategorie_id
+      where trim(b.kennzeichen) = trim(p_kennzeichen)
+        and b.b_id = 1  -- Status "offen"
+        and rownum = 1;
+      
+      v_buchung_gefunden := 1;
+      dbms_output.put_line('-> Fahrzeug im MANUELLEN VERFAHREN gefunden');
+      dbms_output.put_line('   Buchung_ID: ' || v_buchung_id);
+      dbms_output.put_line('   Gebuchte Achszahl-Kategorie: ' || v_kategorie_achszahl);
+      
+    exception
+      when no_data_found then
+        v_buchung_gefunden := 0;
+        dbms_output.put_line('-> Fahrzeug NICHT im manuellen Verfahren');
+    end;
+    
+    -- =========================================================================
+    -- 4. Manuelles Verfahren durchführen
+    -- =========================================================================
+    if v_buchung_gefunden = 1 then
+      -- Achsprüfung im manuellen Verfahren
+      dbms_output.put_line('--- Achsprüfung Manuelles Verfahren ---');
+      
+      -- Parse Achszahl aus Kategorie (z.B. "= 3" oder ">= 5")
+      if v_kategorie_achszahl like '>= 5' then
+        -- Kategorie für >= 5 Achsen
+        if p_achszahl < 5 then
+          dbms_output.put_line('FEHLER: Kategorie >= 5 Achsen, aber übermittelt: ' || p_achszahl);
+          raise_application_error(-20002, 'Achszahl stimmt nicht mit gebuchter Kategorie überein');
+        end if;
+      else
+        -- Kategorie für exakte Achszahl (= 2, = 3, = 4)
+        declare
+          v_soll_achsen number;
+        begin
+          v_soll_achsen := to_number(substr(v_kategorie_achszahl, 3));
+          if p_achszahl != v_soll_achsen then
+            dbms_output.put_line('FEHLER: Achszahl stimmt nicht überein!');
+            dbms_output.put_line('Gebucht: ' || v_soll_achsen || ', Übermittelt: ' || p_achszahl);
+            raise_application_error(-20002, 'Achszahl stimmt nicht mit gebuchter Kategorie überein');
+          end if;
+        end;
+      end if;
+      
+      dbms_output.put_line('Achsprüfung erfolgreich');
+      
+      -- Prüfung auf Doppelbefahrung
+      dbms_output.put_line('--- Prüfung Doppelbefahrung ---');
+      if v_buchung_abschnitt = p_mautabschnitt then
+        dbms_output.put_line('FEHLER: Abschnitt wurde bereits befahren!');
+        raise_application_error(-20003, 'Abschnitt wurde bereits im Rahmen dieser Buchung befahren');
+      end if;
+      
+      -- Offene Buchung für den Abschnitt suchen
+      declare
+        v_abschnitt_bereits_gebucht number;
+      begin
+        select count(*) into v_abschnitt_bereits_gebucht
+        from buchung
+        where trim(kennzeichen) = trim(p_kennzeichen)
+          and abschnitts_id = p_mautabschnitt
+          and b_id = 1;  -- Status "offen"
+        
+        if v_abschnitt_bereits_gebucht > 0 then
+          dbms_output.put_line('FEHLER: Offene Buchung für diesen Abschnitt existiert bereits!');
+          raise_application_error(-20003, 'Abschnitt wurde bereits im Rahmen einer offenen Buchung befahren');
+        end if;
+      end;
+      
+      dbms_output.put_line('Keine Doppelbefahrung festgestellt');
+      
+      -- Buchung abschließen
+      update buchung
+      set b_id = 3,  -- Status "abgeschlossen"
+          befahrungsdatum = systimestamp
+      where buchung_id = v_buchung_id;
+      
+      commit;
+      dbms_output.put_line('Buchung abgeschlossen (BUCHUNG_ID: ' || v_buchung_id || ')');
+      dbms_output.put_line('=== Manuelles Verfahren erfolgreich ===');
+      return;
+    end if;
+    
+    -- =========================================================================
+    -- 5. Fehlerfall: Fahrzeug unbekannt
+    -- =========================================================================
+    dbms_output.put_line('FEHLER: Fahrzeug weder im Automatik- noch im manuellen Verfahren gefunden!');
+    raise_application_error(-20001, 'Fahrzeug unbekannt oder nicht registriert');
+    
   end berechnemaut;
   
 end maut_service;
